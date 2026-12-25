@@ -1,12 +1,11 @@
 """Integrate new documents into a trained GR model with DOME.
 
-Edit set: for each of --num_docs new documents, the document text plus up to --pseudo_num
-pseudo-queries, all mapped to the document's docid.
+--num_docs new documents are sampled among those with at least one real query. Edit set:
+the document text plus up to --pseudo_num pseudo-queries, all mapped to the document's
+docid. The first real query of each edited document is saved for evaluation.
 
-Stage (b) is split across processes (python ... for one GPU, accelerate launch for several).
-Each process saves its edit vectors to --z_dir; process 0 waits for all of them, then runs
-stage (c) and saves the edited model. Saved edit vectors are reused when only stage (c)
-settings change.
+Each process keeps its request shard through the layer updates. Rank 0 solves
+the global system for each layer and saves the edited model.
 """
 import argparse
 import os
@@ -14,8 +13,10 @@ import random
 import sys
 import time
 from collections import defaultdict
+from datetime import timedelta
 
 import torch
+import torch.distributed as dist
 from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -50,8 +51,6 @@ def main():
     p.add_argument('--output_dir', default='output/dome')
     p.add_argument('--hparams', default=None, help='json file overriding fields of DOMEHyperParams')
     p.add_argument('--num_docs', type=int, default=100, help='number of new docs to integrate')
-    p.add_argument('--sample_from', choices=['dev2', 'all'], default='dev2',
-                   help="'dev2': only new docs that have dev2 queries; 'all': any new doc")
     p.add_argument('--pseudo_num', type=int, default=10)
     p.add_argument('--max_len', type=int, default=32)
     p.add_argument('--cache_dir', default='output/stats', help='covariance cache')
@@ -62,6 +61,16 @@ def main():
     rank = int(os.environ.get('RANK', 0))
     world = int(os.environ.get('WORLD_SIZE', 1))
     torch.cuda.set_device(int(os.environ.get('LOCAL_RANK', 0)))
+    if world > 1:
+        dist.init_process_group('nccl', timeout=timedelta(hours=4))
+    try:
+        run(args, rank, world)
+    finally:
+        if world > 1:
+            dist.destroy_process_group()
+
+
+def run(args, rank, world):
     main_proc = rank == 0
     log = print if main_proc else (lambda *a, **k: None)
     set_seed(args.seed)  # every process builds the same request list
@@ -75,15 +84,15 @@ def main():
                                 os.path.join(d, 'corpus_docids_rq_2.json')])
     n_old = len(read_json(os.path.join(d, 'corpus1.json')))
     new_docs = read_json(os.path.join(d, 'corpus2.json'))
-    dev2 = read_json(os.path.join(d, 'dev2.json'))
     pseudo = defaultdict(list)
     for q, idx in read_json(os.path.join(d, 'train2.json.qg.json')):
         pseudo[int(idx)].append(q)
 
-    if args.sample_from == 'dev2':
-        pool = sorted({int(x[1]) - n_old for x in dev2})
-    else:
-        pool = list(range(len(new_docs)))
+    # Sample among new docs that have a real query and keep the first one per doc for evaluation.
+    eval_query = {}
+    for q, idx in read_json(os.path.join(d, 'train2.json')):
+        eval_query.setdefault(int(idx), q)
+    pool = sorted(g - n_old for g in eval_query)
     doc_ids = sorted(random.sample(pool, min(args.num_docs, len(pool))))
     items = []
     for i in doc_ids:
@@ -99,53 +108,57 @@ def main():
     # stage (b): edit vectors, split over processes
     meta = {'num_requests': len(requests), 'last_layer': hp.layers[-1],
             'z_hparams': {k: getattr(hp, k) for k in Z_KEYS}, 'model_path': args.model_path,
-            'num_docs': args.num_docs, 'sample_from': args.sample_from,
-            'pseudo_num': args.pseudo_num, 'seed': args.seed}
+            'num_docs': args.num_docs, 'pseudo_num': args.pseudo_num, 'seed': args.seed,
+            'pool': 'docs_with_query'}
     z_dir = args.z_dir or os.path.join(args.output_dir, 'z')
     os.makedirs(z_dir, exist_ok=True)
     my_path = shard_path(z_dir, rank, world)
-    if load_shard(my_path, meta) is None:
+    requests = requests[rank::world]
+    shard = load_shard(my_path, meta)
+    if shard is None:
         t = time.time()
-        zs, ok = compute_z(model, tokenizer, requests[rank::world], hp, args.max_len, verbose=main_proc)
+        if requests:
+            zs, ok = compute_z(model, tokenizer, requests, hp, args.max_len, verbose=main_proc)
+        else:
+            zs = torch.empty(0, model.config.d_model)
+            ok = torch.empty(0, dtype=torch.bool)
         torch.save({'meta': meta, 'zs': zs.cpu(), 'ok': ok}, my_path + '.tmp')
         os.replace(my_path + '.tmp', my_path)
         print(f'[rank {rank}] {len(zs)} edit vectors done in {(time.time() - t) / 60:.1f} min')
     else:
+        zs, ok = shard['zs'], shard['ok']
         print(f'[rank {rank}] reusing {my_path}')
-    if not main_proc:
-        return
-
-    shards = [None] * world
-    while True:
-        for r in range(world):
-            if shards[r] is None:
-                shards[r] = load_shard(shard_path(z_dir, r, world), meta)
-        missing = [r for r in range(world) if shards[r] is None]
-        if not missing:
-            break
-        print(f'waiting for edit vectors of ranks {missing} ...')
-        time.sleep(60)
-    zs = torch.empty(len(requests), shards[0]['zs'].size(-1))
-    ok = torch.empty(len(requests), dtype=torch.bool)
-    for r, s in enumerate(shards):
-        zs[r::world], ok[r::world] = s['zs'], s['ok']
-    print(f'edit vectors reach target for {ok.float().mean().item():.3f} of {len(requests)} requests')
+    hits = ok.sum().to(model.device)
+    if world > 1:
+        dist.reduce(hits, dst=0)
+    total = meta['num_requests']
+    if main_proc and total:
+        print(f'edit vectors reach target for {hits.item() / total:.3f} of {total} requests')
 
     # stage (c): preserved-knowledge covariance + layer-wise update
-    wo_names = [hp.module_tmp.format(l) + '.wo' for l in hp.layers]
-    cov_pairs = read_json(os.path.join(d, 'train1.json'))
-    random.Random(args.seed).shuffle(cov_pairs)
-    cov = get_covariance(model, tokenizer, cov_pairs, docid_map, wo_names, hp, args.cache_dir)
-    apply_dome(model, tokenizer, requests, zs, cov, hp, args.max_len)
-    print(f'request accuracy after editing: {request_accuracy(model, tokenizer, requests, args.max_len):.4f}')
+    cov = None
+    if main_proc and total:
+        wo_names = [hp.module_tmp.format(l) + '.wo' for l in hp.layers]
+        cov_pairs = read_json(os.path.join(d, 'train1.json'))
+        random.Random(args.seed).shuffle(cov_pairs)
+        cov = get_covariance(model, tokenizer, cov_pairs, docid_map, wo_names, hp, args.cache_dir)
+    if total:
+        if world > 1:
+            dist.barrier()
+        log(f'updating {len(hp.layers)} layers across {world} GPU(s)', flush=True)
+        apply_dome(model, tokenizer, requests, zs, cov, hp, args.max_len, verbose=main_proc)
+        accuracy = request_accuracy(model, tokenizer, requests, args.max_len)
+        log(f'request accuracy after editing: {accuracy:.4f}')
+    if not main_proc:
+        return
 
     model.save_pretrained(args.output_dir)
     tokenizer.save_pretrained(args.output_dir)
     edited = [n_old + i for i in doc_ids]
     write_json(os.path.join(args.output_dir, 'edit_config.json'),
                {'args': vars(args), 'hparams': hp.to_dict(), 'edited_doc_idx': edited}, indent=2)
-    edited = set(edited)
-    write_json(os.path.join(args.output_dir, 'dev2_edited.json'), [x for x in dev2 if int(x[1]) in edited])
+    # one real query per edited doc; the edit set has only text and pseudo-queries
+    write_json(os.path.join(args.output_dir, 'edited_queries.json'), [[eval_query[g], g] for g in edited])
     print(f'saved edited model to {args.output_dir}')
 
 

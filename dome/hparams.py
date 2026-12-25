@@ -21,11 +21,12 @@ class DOMEHyperParams:
     z_batch_size: int = 256
 
     # stage (c): layer-wise weight update
-    mom2_update_weight: float = 300.0
+    mom2_update_weight: float = 1000.0
     mom2_n_samples: int = 400000
     mom2_batch_size: int = 64
     key_batch_size: int = 64
     ridge: float = 1e-4
+    update_scale: float = 1.5
 
     @classmethod
     def from_json(cls, path):

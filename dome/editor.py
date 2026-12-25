@@ -1,6 +1,9 @@
 """Edit requests and stage (c): MEMIT-style closed-form updates of the FFN output
 projections (wo) of the critical layers."""
+import time
+
 import torch
+import torch.distributed as dist
 
 from dome.nethook import encode_batch, get_module
 from dome.utils import docid_to_str
@@ -29,57 +32,83 @@ def build_requests(model, tokenizer, items, docid_map, max_len=32, batch_size=64
     return requests, n_correct
 
 
-@torch.no_grad()
-def _layer_stats(model, tokenizer, requests, zs, wo_name, out_name, scale, max_len, batch_size):
-    """K K^T and R K^T, accumulated in chunks. K: wo inputs at the last decoder position;
-    R: (z - current output of the last critical FFN) * scale."""
+def _decoder_batches(model, tokenizer, requests, max_len, batch_size, cache):
+    # Only decoder weights change. Bound the per-rank cache for large edits.
     device = next(model.parameters()).device
-    KKt = RKt = 0
-    rnorm = 0.0
+    budget = 1 << 30
     for i in range(0, len(requests), batch_size):
-        reqs = requests[i:i + batch_size]
-        enc, dec, last = encode_batch(tokenizer, [r['text'] for r in reqs], [r['prefix'] for r in reqs],
-                                      max_len, device, model.config.decoder_start_token_id)
-        rows = torch.arange(len(reqs), device=device)
+        if i in cache:
+            batch = cache[i]
+        else:
+            reqs = requests[i:i + batch_size]
+            enc, dec, last = encode_batch(tokenizer, [r['text'] for r in reqs], [r['prefix'] for r in reqs],
+                                          max_len, device, model.config.decoder_start_token_id)
+            batch = (model.get_encoder()(**enc).last_hidden_state, enc['attention_mask'], dec, last)
+        budget -= sum(x.numel() * x.element_size() for x in batch)
+        if budget >= 0:
+            cache[i] = batch
+        yield i, batch
+
+
+def _layer_stats(model, batches, zs, wo, out_module, scale):
+    """Sum sufficient statistics over local batches, including empty shards."""
+    device = wo.weight.device
+    d_model, d_ff = wo.weight.shape
+    KKt = torch.zeros(d_ff, d_ff, device=device, dtype=torch.float64)
+    RKt = torch.zeros(d_model, d_ff, device=device, dtype=torch.float64)
+    stats = torch.zeros(2, device=device, dtype=torch.float64)
+    for i, (hidden, mask, dec, last) in batches:
+        rows = torch.arange(len(last), device=device)
         buf = {}
-        h1 = get_module(model, wo_name).register_forward_hook(
+        h1 = wo.register_forward_hook(
             lambda m, inp, out: buf.__setitem__('k', inp[0][rows, last].double()))
-        h2 = get_module(model, out_name).register_forward_hook(
+        h2 = out_module.register_forward_hook(
             lambda m, inp, out: buf.__setitem__('h', out[rows, last].double()))
         try:
-            model(**enc, decoder_input_ids=dec)
+            model.get_decoder()(input_ids=dec, encoder_hidden_states=hidden,
+                                encoder_attention_mask=mask, use_cache=False)
         finally:
             h1.remove()
             h2.remove()
         k = buf['k']
-        r = (zs[i:i + batch_size].to(device).double() - buf['h']) * scale
-        KKt = KKt + k.T @ k
-        RKt = RKt + r.T @ k
-        rnorm += r.norm(dim=-1).sum().item()
-    return KKt, RKt, rnorm / len(requests)
+        r = (zs[i:i + len(last)].double() - buf['h']) * scale
+        KKt.addmm_(k.T, k)
+        RKt.addmm_(r.T, k)
+        stats[0] += r.norm(dim=-1).sum()
+        stats[1] += len(last)
+    if dist.is_initialized():
+        for tensor in (KKt, RKt, stats):
+            dist.reduce(tensor, dst=0)
+    return KKt, RKt, stats
 
 
 @torch.no_grad()
 def apply_dome(model, tokenizer, requests, zs, cov, hparams, max_len=32, verbose=True):
-    """Edit the model in place. zs: (N, d_model) targets for the last critical FFN output;
-    cov: {wo module name: (d_ff, d_ff) second moment of preserved keys}.
-
-    Layers are updated one after another; each takes 1 / (remaining layers) of the residual
-    still measured at the last critical FFN output."""
+    """Each rank supplies matching requests and zs. Only rank 0 needs cov."""
     device = next(model.parameters()).device
-    out_name = hparams.module_tmp.format(hparams.layers[-1])
+    main = not dist.is_initialized() or dist.get_rank() == 0
+    out_module = get_module(model, hparams.module_tmp.format(hparams.layers[-1]))
+    cache = {}
+    zs = zs.to(device)
     for i, layer in enumerate(hparams.layers):
+        start = time.perf_counter()
         wo_name = hparams.module_tmp.format(layer) + '.wo'
         wo = get_module(model, wo_name)
-        KKt, RKt, rnorm = _layer_stats(model, tokenizer, requests, zs, wo_name, out_name,
-                                       1.0 / (len(hparams.layers) - i), max_len, hparams.key_batch_size)
-        A = hparams.mom2_update_weight * cov[wo_name].to(device).double() + KKt
-        A += hparams.ridge * torch.eye(A.size(0), device=device, dtype=A.dtype)
-        upd = torch.linalg.solve(A, RKt.T).T  # (d_model, d_ff); A is symmetric
-        wo.weight.add_(upd.to(wo.weight.dtype))
-        if verbose:
+        batches = _decoder_batches(model, tokenizer, requests, max_len, hparams.key_batch_size, cache)
+        scale = hparams.update_scale / (len(hparams.layers) - i)
+        KKt, RKt, stats = _layer_stats(model, batches, zs, wo, out_module, scale)
+        if main:
+            KKt.add_(cov[wo_name].to(device).double(), alpha=hparams.mom2_update_weight)
+            KKt.diagonal().add_(hparams.ridge)
+            upd = torch.linalg.solve(KKt, RKt.T).T
+            wo.weight.add_(upd.to(wo.weight.dtype))
+        if dist.is_initialized():
+            dist.broadcast(wo.weight, src=0)
+        if main and verbose:
+            rnorm = (stats[0] / stats[1]).item()
             print(f'layer {layer}: |resid| {rnorm:.3f} |upd| {upd.norm().item():.3f} '
-                  f'|W| {wo.weight.norm().item():.3f}')
+                  f'|W| {wo.weight.norm().item():.3f} time {time.perf_counter() - start:.2f}s', flush=True)
+        del KKt, RKt
     return model
 
 
@@ -87,12 +116,15 @@ def apply_dome(model, tokenizer, requests, zs, cov, hparams, max_len=32, verbose
 def request_accuracy(model, tokenizer, requests, max_len=32, batch_size=64):
     """Fraction of requests whose target token is the argmax at the edited position."""
     device = next(model.parameters()).device
-    hits = 0
+    counts = torch.tensor([0, len(requests)], device=device)
     for i in range(0, len(requests), batch_size):
         reqs = requests[i:i + batch_size]
         enc, dec, last = encode_batch(tokenizer, [r['text'] for r in reqs], [r['prefix'] for r in reqs],
                                       max_len, device, model.config.decoder_start_token_id)
         logits = model(**enc, decoder_input_ids=dec).logits
         pred = logits[torch.arange(len(reqs), device=device), last].argmax(-1)
-        hits += int(pred.eq(torch.tensor([r['target'] for r in reqs], device=device)).sum())
-    return hits / max(1, len(requests))
+        counts[0] += pred.eq(torch.tensor([r['target'] for r in reqs], device=device)).sum()
+    if dist.is_initialized():
+        dist.all_reduce(counts)
+    hits, total = counts.tolist()
+    return hits / max(1, total)

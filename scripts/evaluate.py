@@ -1,7 +1,8 @@
 """Constrained beam-search evaluation of a GR model.
 
-The trie covers all docids (initial + new), so the same model is scored on dev1
-(queries for initial docs) and dev2 (queries for new docs).
+The trie covers all docids (initial + new). Reports 'seen doc results' on queries of the
+initial docs and, for an edited model, 'new doc results' on the real queries of the
+edited docs (edited_queries.json written by run_dome.py).
 Single GPU: python scripts/evaluate.py ...; several: accelerate launch scripts/evaluate.py ...
 """
 import argparse
@@ -43,8 +44,9 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument('--data_dir', default='data/nq320k')
     p.add_argument('--model_path', required=True, help='HF model dir (trained or edited)')
-    p.add_argument('--splits', nargs='+', default=['dev1.json', 'dev2.json'],
-                   help='file names under --data_dir, or paths')
+    p.add_argument('--seen', default='dev1.json', help='queries of the initial docs (under --data_dir, or a path)')
+    p.add_argument('--new', default=None,
+                   help='queries of the new docs (default <model_path>/edited_queries.json if it exists)')
     p.add_argument('--num_beams', type=int, default=100)
     p.add_argument('--batch_size', type=int, default=4)
     p.add_argument('--max_queries', type=int, default=None)
@@ -59,16 +61,20 @@ def main():
                                 os.path.join(d, 'corpus_docids_rq_2.json')])
     trie = build_docid_trie(tokenizer, docid_map, model.config.decoder_start_token_id)
 
+    new = args.new or os.path.join(args.model_path, 'edited_queries.json')
+    sets = {'seen doc results': args.seen}
+    if os.path.exists(new) or os.path.exists(os.path.join(d, new)):
+        sets['new doc results'] = new
     results = {}
-    for split in args.splits:
-        queries = read_json(split if os.path.exists(split) else os.path.join(d, split))[:args.max_queries]
+    for name, path in sets.items():
+        queries = read_json(path if os.path.exists(path) else os.path.join(d, path))[:args.max_queries]
         shard = queries[acc.process_index::acc.num_processes]
         preds, labels = predict(model, tokenizer, shard, docid_map, trie, args.num_beams, args.batch_size,
                                 disable_bar=not acc.is_main_process)
         preds, labels = gather_object(preds), gather_object(labels)
         if acc.is_main_process:
-            results[split] = eval_metrics(preds, labels)
-            print(split, results[split])
+            results[name] = eval_metrics(preds, labels)
+            print(f'{name}: {results[name]}')
     if args.output and acc.is_main_process:
         write_json(args.output, results, indent=2)
 

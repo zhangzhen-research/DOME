@@ -22,16 +22,14 @@ python scripts/get_docids.py  --data_dir $DATA
 $LAUNCH scripts/train_gr.py --data_dir $DATA --model_path $T5 --output_dir $GR
 
 # 4. before editing
-$LAUNCH scripts/evaluate.py --data_dir $DATA --model_path $GR/final \
-    --splits dev1.json dev2.json --output $GR/eval.json
+$LAUNCH scripts/evaluate.py --data_dir $DATA --model_path $GR/final --output $GR/eval.json
 
 # 5. (optional) locate critical layers; T5-large gives 14-18, the default in dome/hparams.py
 python scripts/locate_layers.py --data_dir $DATA --model_path $GR/final --output $GR/layer_effects.json
 
-# 6. DOME
+# 6. DOME (for NUM_DOCS 200/300/500/1000 add: --hparams configs/dome_$NUM_DOCS.json)
 $LAUNCH scripts/run_dome.py --data_dir $DATA --model_path $GR/final --output_dir $EDIT \
     --num_docs $NUM_DOCS --cache_dir $GR/stats
 
-# 7. after editing: initial docs, edited new docs
-$LAUNCH scripts/evaluate.py --data_dir $DATA --model_path $EDIT \
-    --splits dev1.json $EDIT/dev2_edited.json --output $EDIT/eval.json
+# 7. after editing: seen (initial) docs and new (edited) docs
+$LAUNCH scripts/evaluate.py --data_dir $DATA --model_path $EDIT --output $EDIT/eval.json
