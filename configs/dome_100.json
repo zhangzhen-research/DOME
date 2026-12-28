@@ -1,0 +1,5 @@
+{
+  "layers": [14, 15, 16, 17, 18],
+  "update_scale": 2.0,
+  "mom2_update_weight": 750
+}
